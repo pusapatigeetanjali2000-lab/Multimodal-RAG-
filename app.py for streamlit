@@ -1,0 +1,414 @@
+"""
+NovaCore Multimodal RAG - Streamlit version
+Same pipeline as Build_Multimodal_RAG_NovaCore.ipynb, with a live view of the
+PDF -> image conversion.
+
+Run:  streamlit run app.py
+"""
+import base64
+import io
+import os
+import time
+from pathlib import Path
+
+import fitz  # PyMuPDF
+import pandas as pd
+import streamlit as st
+from groq import Groq
+from langchain_core.documents import Document
+from langchain_core.output_parsers import StrOutputParser
+from langchain_core.prompts import ChatPromptTemplate
+from langchain_groq import ChatGroq
+from langchain_huggingface import HuggingFaceEmbeddings
+from langchain_pinecone import PineconeVectorStore
+from PIL import Image
+from pinecone import Pinecone, ServerlessSpec
+
+st.set_page_config(page_title="NovaCore Multimodal RAG", page_icon="📄", layout="wide")
+
+DEFAULT_PDF = Path("NovaCore_Multimodal_Company_Report_2026.pdf")
+WORK_DIR = Path("novacore_work")
+PAGE_DIR = WORK_DIR / "page_renders"       # full-page PDF -> PNG
+IMAGE_DIR = WORK_DIR / "extracted_images"  # embedded images / charts
+for d in (PAGE_DIR, IMAGE_DIR):
+    d.mkdir(parents=True, exist_ok=True)
+
+# --------------------------------------------------------------------------
+# Sidebar: configuration
+# --------------------------------------------------------------------------
+with st.sidebar:
+    st.header("Configuration")
+    groq_key = st.text_input("Groq API key", type="password",
+                             value=os.getenv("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", ""))
+    pinecone_key = st.text_input("Pinecone API key", type="password",
+                                 value=os.getenv("pcsk_4GEeh9_UGbm8caSrSoGKBicFPqnP2K4xjNtzyCuHwrLG4ff7yxNcNwtckYkSExmaqUikGq", ""))
+    st.divider()
+    text_model = st.text_input("Text model", "openai/gpt-oss-20b")
+    vision_model = st.text_input("Vision model", "qwen/qwen3.8-27b")
+    embedding_model = st.text_input("Embedding model",
+                                    "sentence-transformers/all-MiniLM-L6-v2")
+    st.divider()
+    index_name = st.text_input("Pinecone index", "novacore-multimodal-rag")
+    namespace = st.text_input("Pinecone namespace", "fy2026-demo")
+    top_k = st.slider("Top-k retrieved", 1, 10, 5)
+    render_zoom = st.slider("Page render zoom", 1.0, 3.0, 1.5, 0.25,
+                            help="Higher = sharper page images, slower.")
+
+ready = bool(groq_key and pinecone_key)
+
+
+# --------------------------------------------------------------------------
+# Helpers (ported from the notebook)
+# --------------------------------------------------------------------------
+def image_to_data_uri(image_path) -> str:
+    with Image.open(image_path) as img:
+        img = img.convert("RGB")
+        img.thumbnail((1600, 1600))
+        buf = io.BytesIO()
+        img.save(buf, format="JPEG", quality=85)
+    return "data:image/jpeg;base64," + base64.b64encode(buf.getvalue()).decode()
+
+
+@st.cache_resource(show_spinner="Loading embedding model...")
+def get_embeddings(model_name: str):
+    return HuggingFaceEmbeddings(model_name=model_name,
+                                 encode_kwargs={"normalize_embeddings": True})
+
+
+def summarize_visual(client: Groq, model: str, image_path, page_number: int) -> str:
+    prompt = f"""
+This visual was extracted from page {page_number} of the NovaCore FY2026 company report.
+
+Describe the useful business information visible in the visual.
+
+If it is a chart or graph:
+- mention important values
+- mention highest/lowest values
+- mention the main trend
+
+If it is a diagram:
+- identify important components
+- explain the flow or relationships
+
+If it is a normal business image:
+- describe the useful factual information
+
+Keep the description concise and factual.
+"""
+    resp = client.chat.completions.create(
+        model=model,
+        messages=[{"role": "user", "content": [
+            {"type": "text", "text": prompt},
+            {"type": "image_url", "image_url": {"url": image_to_data_uri(image_path)}},
+        ]}],
+        temperature=0,
+        max_completion_tokens=500,
+    )
+    return resp.choices[0].message.content.strip()
+
+
+def render_pages(pdf_path: Path, zoom: float) -> list[Path]:
+    """PDF -> one PNG per page."""
+    paths = []
+    with fitz.open(str(pdf_path)) as pdf:
+        for i, page in enumerate(pdf, start=1):
+            pix = page.get_pixmap(matrix=fitz.Matrix(zoom, zoom), alpha=False)
+            out = PAGE_DIR / f"{pdf_path.stem}_page_{i}.png"
+            pix.save(str(out))
+            paths.append(out)
+    return paths
+
+
+def extract_documents(pdf_path: Path, client: Groq, vmodel: str, zoom: float):
+    """Text + tables + visuals -> LangChain Documents, with live UI updates."""
+    documents: list[Document] = []
+    seen_xrefs: set[int] = set()
+    pdf = fitz.open(str(pdf_path))
+    total = len(pdf)
+    progress = st.progress(0.0, text="Starting...")
+
+    for page_index in range(total):
+        page = pdf[page_index]
+        pno = page_index + 1
+        progress.progress(page_index / total, text=f"Processing page {pno}/{total}")
+
+        with st.expander(f"Page {pno}", expanded=(pno == 1)):
+            left, right = st.columns([1, 1.4])
+
+            # --- PDF page -> image (what the user wants to watch)
+            pix = page.get_pixmap(matrix=fitz.Matrix(zoom, zoom), alpha=False)
+            page_png = PAGE_DIR / f"{pdf_path.stem}_page_{pno}.png"
+            pix.save(str(page_png))
+            left.image(str(page_png), caption=f"Page {pno} rendered to image",
+                       use_container_width=True)
+
+            log = []
+
+            # --- 1. text
+            text = page.get_text("text").strip()
+            if text:
+                documents.append(Document(page_content=text, metadata={
+                    "page": pno, "modality": "text", "source": pdf_path.name}))
+            log.append(f"**Text:** {len(text)} characters")
+
+            # --- 2. tables
+            n_tables = 0
+            try:
+                for tno, table in enumerate(page.find_tables().tables, start=1):
+                    df = table.to_pandas()
+                    if not df.empty:
+                        n_tables += 1
+                        documents.append(Document(
+                            page_content=df.to_markdown(index=False),
+                            metadata={"page": pno, "modality": "table",
+                                      "table_number": tno, "source": pdf_path.name}))
+                        right.caption(f"Table {tno}")
+                        right.dataframe(df, use_container_width=True)
+            except Exception as e:
+                log.append(f"Table warning: {e}")
+            log.append(f"**Tables:** {n_tables}")
+
+            # --- 3. embedded images / charts / diagrams
+            n_img = 0
+            for ino, info in enumerate(page.get_images(full=True), start=1):
+                xref = info[0]
+                if xref in seen_xrefs:
+                    continue
+                seen_xrefs.add(xref)
+                data = pdf.extract_image(xref)
+                img_path = IMAGE_DIR / f"page_{pno}_image_{ino}.{data['ext']}"
+                img_path.write_bytes(data["image"])
+                right.image(str(img_path), caption=f"Extracted image {ino}",
+                            use_container_width=True)
+                try:
+                    summary = summarize_visual(client, vmodel, img_path, pno)
+                    documents.append(Document(page_content=summary, metadata={
+                        "page": pno, "modality": "visual",
+                        "image_path": str(img_path), "source": pdf_path.name}))
+                    right.info(f"Vision summary: {summary}")
+                    n_img += 1
+                except Exception as e:
+                    right.warning(f"Vision failed on page {pno}: {e}")
+            log.append(f"**Visuals summarized:** {n_img}")
+            right.markdown("  \n".join(log))
+
+    pdf.close()
+    progress.progress(1.0, text="Extraction complete")
+    return documents
+
+
+def ensure_index(pc: Pinecone, name: str, dim: int):
+    if not pc.has_index(name):
+        pc.create_index(name=name, dimension=dim, metric="cosine",
+                        spec=ServerlessSpec(cloud="aws", region="us-east-1"))
+        while not pc.describe_index(name).status["ready"]:
+            time.sleep(2)
+    return pc.Index(name)
+
+
+def format_context(docs) -> str:
+    return "\n\n".join(
+        f"[Page {d.metadata.get('page')} | {d.metadata.get('modality', '').upper()}]\n{d.page_content}"
+        for d in docs)
+
+
+RAG_PROMPT = ChatPromptTemplate.from_template("""
+You are a helpful assistant answering questions about the
+NovaCore Systems FY2026 company report.
+
+Use ONLY the retrieved context below.
+
+If the answer is not available in the context, say:
+"I could not find that information in the report."
+
+Mention page numbers when possible.
+
+CONTEXT:
+{context}
+
+QUESTION:
+{question}
+
+ANSWER:
+""")
+
+
+def answer_with_vision(client, vmodel, question, context, image_paths):
+    content = [{"type": "text", "text": f"""
+You are answering questions about the NovaCore Systems FY2026 report.
+
+Use ONLY the retrieved context and the attached retrieved visuals.
+
+RETRIEVED CONTEXT:
+{context}
+
+QUESTION:
+{question}
+
+Instructions:
+- Answer factually.
+- Use the attached visuals when relevant.
+- Mention page numbers.
+- If the information is missing, say you could not find it.
+"""}]
+    for p in image_paths[:3]:
+        content.append({"type": "image_url",
+                        "image_url": {"url": image_to_data_uri(p)}})
+    resp = client.chat.completions.create(
+        model=vmodel, messages=[{"role": "user", "content": content}],
+        temperature=0, max_completion_tokens=900)
+    return resp.choices[0].message.content.strip()
+
+
+def ask_rag(question, retriever, client, tmodel, vmodel):
+    docs = retriever.invoke(question)
+    context = format_context(docs)
+    image_paths = [d.metadata["image_path"] for d in docs
+                   if d.metadata.get("modality") == "visual"
+                   and d.metadata.get("image_path")
+                   and Path(d.metadata["image_path"]).exists()]
+    if image_paths:
+        answer = answer_with_vision(client, vmodel, question, context, image_paths)
+    else:
+        llm = ChatGroq(model=tmodel, temperature=0)
+        answer = (RAG_PROMPT | llm | StrOutputParser()).invoke(
+            {"context": context, "question": question})
+    return {"answer": answer, "docs": docs, "image_paths": image_paths}
+
+
+# --------------------------------------------------------------------------
+# Main UI
+# --------------------------------------------------------------------------
+st.title("📄 NovaCore Multimodal RAG")
+st.caption("PDF → page images → text / tables / visuals → Pinecone → answers with visual evidence")
+
+if not ready:
+    st.warning("Enter your Groq and Pinecone API keys in the sidebar to begin.")
+
+os.environ["GROQ_API_KEY"] = groq_key
+os.environ["PINECONE_API_KEY"] = pinecone_key
+
+ss = st.session_state
+ss.setdefault("pdf_path", None)
+ss.setdefault("documents", None)
+ss.setdefault("indexed", False)
+ss.setdefault("chat", [])
+
+tab_pdf, tab_extract, tab_chat = st.tabs(
+    ["1 · PDF → Images", "2 · Extract & Index", "3 · Ask"])
+
+# ---- Tab 1: choose PDF and watch conversion --------------------------------
+with tab_pdf:
+    uploaded = st.file_uploader("Upload a PDF", type="pdf")
+    if uploaded:
+        path = WORK_DIR / uploaded.name
+        path.write_bytes(uploaded.getvalue())
+        if ss.pdf_path != str(path):
+            ss.pdf_path, ss.documents, ss.indexed = str(path), None, False
+    elif DEFAULT_PDF.exists() and ss.pdf_path is None:
+        ss.pdf_path = str(DEFAULT_PDF)
+        st.info(f"Using default file: {DEFAULT_PDF.name}")
+
+    if ss.pdf_path:
+        pdf_path = Path(ss.pdf_path)
+        st.write(f"**Current PDF:** `{pdf_path.name}`")
+        if st.button("Convert PDF pages to images"):
+            with st.spinner("Rendering pages..."):
+                ss.page_images = render_pages(pdf_path, render_zoom)
+        if ss.get("page_images"):
+            n = len(ss.page_images)
+            page_sel = st.slider("Page", 1, n, 1) if n > 1 else 1
+            st.image(str(ss.page_images[page_sel - 1]),
+                     caption=f"Page {page_sel} of {n}", use_container_width=True)
+            with st.expander("All pages (grid)"):
+                cols = st.columns(4)
+                for i, p in enumerate(ss.page_images):
+                    cols[i % 4].image(str(p), caption=f"Page {i + 1}",
+                                      use_container_width=True)
+    else:
+        st.info("Upload a PDF to start.")
+
+# ---- Tab 2: extraction + indexing -----------------------------------------
+with tab_extract:
+    if not ss.pdf_path:
+        st.info("Choose a PDF in tab 1 first.")
+    elif st.button("Run extraction + index to Pinecone", disabled=not ready,
+                   type="primary"):
+        client = Groq(api_key=groq_key)
+        ss.documents = extract_documents(Path(ss.pdf_path), client,
+                                         vision_model, render_zoom)
+
+        df = pd.DataFrame([{"page": d.metadata["page"],
+                            "modality": d.metadata["modality"],
+                            "preview": d.page_content[:140].replace("\n", " ")}
+                           for d in ss.documents])
+        st.subheader("Extracted documents")
+        st.dataframe(df, use_container_width=True)
+        st.bar_chart(df["modality"].value_counts())
+
+        with st.status("Indexing in Pinecone...", expanded=True) as status:
+            embeddings = get_embeddings(embedding_model)
+            dim = len(embeddings.embed_query("dimension check"))
+            st.write(f"Embedding dimension: {dim}")
+            pc = Pinecone(api_key=pinecone_key)
+            index = ensure_index(pc, index_name, dim)
+            try:
+                index.delete(delete_all=True, namespace=namespace)
+                st.write(f"Cleared namespace `{namespace}`")
+            except Exception:
+                st.write("Namespace was empty.")
+            vs = PineconeVectorStore(index_name=index_name, embedding=embeddings,
+                                     namespace=namespace)
+            vs.add_documents(ss.documents)
+            ss.indexed = True
+            status.update(label=f"Indexed {len(ss.documents)} documents", state="complete")
+
+# ---- Tab 3: chat -----------------------------------------------------------
+with tab_chat:
+    st.caption("If you already indexed this PDF earlier, you can ask questions "
+               "without re-running extraction (the namespace persists in Pinecone; "
+               "retrieved images only display if the extracted files still exist locally).")
+
+    examples = [
+        "What does NovaCore Systems do and where is the company headquartered?",
+        "Which region had the highest year-over-year revenue growth?",
+        "According to the revenue graph, which quarter had the highest revenue?",
+        "According to the supply-chain diagram, what is the critical quality-control point?",
+        "How did average support resolution time change from January to August?",
+        "What percentage of electricity at the Penang facility came from solar?",
+    ]
+    pick = st.selectbox("Example questions", [""] + examples)
+
+    for m in ss.chat:
+        with st.chat_message(m["role"]):
+            st.markdown(m["content"])
+            for p in m.get("images", []):
+                st.image(p, use_container_width=True)
+            if m.get("sources"):
+                with st.expander("Retrieved sources"):
+                    st.dataframe(pd.DataFrame(m["sources"]), use_container_width=True)
+
+    question = st.chat_input("Ask about the report...") or (pick or None)
+    if question and ready:
+        ss.chat.append({"role": "user", "content": question})
+        with st.chat_message("user"):
+            st.markdown(question)
+        with st.chat_message("assistant"):
+            with st.spinner("Retrieving and answering..."):
+                embeddings = get_embeddings(embedding_model)
+                vs = PineconeVectorStore(index_name=index_name, embedding=embeddings,
+                                         namespace=namespace)
+                retriever = vs.as_retriever(search_kwargs={"k": top_k})
+                res = ask_rag(question, retriever, Groq(api_key=groq_key),
+                              text_model, vision_model)
+            st.markdown(res["answer"])
+            for p in res["image_paths"]:
+                st.image(p, caption="Retrieved visual", use_container_width=True)
+            sources = [{"page": d.metadata.get("page"),
+                        "type": d.metadata.get("modality"),
+                        "preview": d.page_content[:120].replace("\n", " ")}
+                       for d in res["docs"]]
+            with st.expander("Retrieved sources"):
+                st.dataframe(pd.DataFrame(sources), use_container_width=True)
+        ss.chat.append({"role": "assistant", "content": res["answer"],
+                        "images": res["image_paths"], "sources": sources})
